@@ -25,6 +25,7 @@ from config import supabase, bulk_queue, PORT
 from bulk_maintenance import sweep_exhausted_files
 from yohr.scheduler import register_yohr_jobs
 from mail_intake import register_mail_intake
+from mail_mirror import register_mail_mirror
 
 app    = Flask(__name__)
 CORS(app, resources={r'/api/*': {'origins': '*'}})
@@ -78,6 +79,7 @@ scheduler.add_job(
 
 register_yohr_jobs(scheduler)
 register_mail_intake(app, scheduler)
+register_mail_mirror(app, scheduler)
 
 scheduler.start()
 logger.info('[Scheduler] Started: parse/10s, submit/5m, poll/10m, ingest/15s')
