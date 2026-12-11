@@ -177,6 +177,41 @@ class Classification(unittest.TestCase):
         self.assertEqual(m['kind'], 'bounce_soft')
 
 
+class BounceInfo(unittest.TestCase):
+    """What sequences need from a bounce: the original Message-ID (exact match), the failed recipient, the status."""
+
+    def _dsn(self, original_part: bytes):
+        return (b'From: MAILER-DAEMON@mx.x.com\r\nTo: owner@a.test\r\nSubject: Undelivered Mail Returned to Sender\r\nMessage-ID: <b@x>\r\n'
+                b'Return-Path: <>\r\nMIME-Version: 1.0\r\n'
+                b'Content-Type: multipart/report; report-type=delivery-status; boundary="B"\r\n\r\n'
+                b'--B\r\nContent-Type: text/plain\r\n\r\nThis is the mail system.\r\n'
+                b'--B\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.x.com\r\n\r\n'
+                b'Final-Recipient: rfc822; Gone@Y.com\r\nAction: failed\r\nStatus: 5.1.1\r\n\r\n'
+                + original_part + b'--B--\r\n')
+
+    def test_dsn_with_attached_original(self):
+        m, _ = parse(self._dsn(b'--B\r\nContent-Type: message/rfc822\r\n\r\nFrom: owner@a.test\r\nTo: gone@y.com\r\n'
+                               b'Message-ID: <sxr.abc123@a.test>\r\nSubject: Hi\r\n\r\nbody\r\n'))
+        self.assertEqual(m['kind'], 'bounce_hard')
+        self.assertEqual(m['bounce'], {'original_message_id': '<sxr.abc123@a.test>', 'recipient': 'gone@y.com', 'status': '5.1.1'})
+
+    def test_dsn_with_headers_only_original(self):
+        m, _ = parse(self._dsn(b'--B\r\nContent-Type: text/rfc822-headers\r\n\r\nFrom: owner@a.test\r\nMessage-ID: <sxr.h1@a.test>\r\n\r\n'))
+        self.assertEqual(m['bounce']['original_message_id'], '<sxr.h1@a.test>')
+
+    def test_plain_mailer_daemon_text_falls_back_to_body(self):
+        m, _ = parse(b'From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nTo: owner@a.test\r\nSubject: Delivery Status Notification (Failure)\r\n'
+                     b'Message-ID: <m1@x>\r\n\r\nYour message to nobody@dead.com failed.\r\nThe response was: 550 5.1.1 user unknown\r\n')
+        self.assertEqual(m['kind'], 'bounce_hard')
+        self.assertEqual(m['bounce']['recipient'], 'nobody@dead.com')  # not the owner, not the daemon
+        self.assertEqual(m['bounce']['status'], '5.1.1')
+        self.assertNotIn('original_message_id', m['bounce'])
+
+    def test_ordinary_mail_has_no_bounce_block(self):
+        m, _ = parse(b'From: a@x.com\r\nTo: b@y.com\r\nSubject: hi\r\nMessage-ID: <9@x>\r\n\r\nhello')
+        self.assertNotIn('bounce', m)
+
+
 class Robustness(unittest.TestCase):
     def test_malformed_charset_and_bytes_never_raise(self):
         raw = (b'From: =?x-unknown-charset?q?Bad_Name?= <a@x.com>\r\nSubject: =?bogus-8?B?!!notbase64!!?=\r\nMessage-ID: <bad@x>\r\n'

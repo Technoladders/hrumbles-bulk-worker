@@ -401,6 +401,80 @@ def classify(root, headers: dict, from_email: str | None, subject: str, text: st
     return 'message'
 
 
+_ADDR_RE = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}')
+_DAEMON_LOCALS = ('mailer-daemon', 'postmaster', 'mail-daemon', 'no-reply', 'noreply')
+
+
+def _first_addr(value: str | None) -> str | None:
+    m = _ADDR_RE.search(value or '')
+    return m.group(0).lower() if m else None
+
+
+def bounce_info(root, text: str, own_email: str | None = None) -> dict:
+    """For a bounce (kind bounce_*): which message failed and for whom. Sequences match a bounce by the original
+    Message-ID (exact) or by the failed recipient. Returns only what was found:
+      {'original_message_id': '<...>' (with brackets, as it was sent), 'recipient': 'x@y', 'status': '5.1.1'}"""
+    recipient = status = original = None
+    for _, part in _walk(root):
+        try:
+            ctype = part.get_content_type()
+        except Exception:
+            continue
+        if ctype in ('message/delivery-status', 'message/global-delivery-status'):
+            try:
+                payload = part.get_payload()
+            except Exception:
+                continue
+            for b in (payload if isinstance(payload, list) else [payload]):
+                if isinstance(b, str):
+                    m = re.search(r'(?im)^(?:final|original)-recipient:\s*(?:rfc822;)?\s*(.+)$', b)
+                    recipient = recipient or _first_addr(m.group(1) if m else None)
+                    m = re.search(r'(?im)^status:\s*(\d\.\d{1,3}\.\d{1,3})', b)
+                    status = status or (m.group(1) if m else None)
+                else:
+                    recipient = recipient or _first_addr(_hdr(b, 'Final-Recipient') or _hdr(b, 'Original-Recipient'))
+                    st = _hdr(b, 'Status')
+                    status = status or (st.strip() if st else None)
+        elif ctype in ('message/rfc822', 'message/global'):
+            try:
+                inner = part.get_payload()
+                mid = _hdr(inner[0], 'Message-ID') if isinstance(inner, list) and inner else None
+            except Exception:
+                mid = None
+            original = original or (mid.strip() if mid else None)
+        elif ctype == 'text/rfc822-headers':
+            try:
+                payload = part.get_payload()
+                blob = payload if isinstance(payload, str) else ''
+            except Exception:
+                blob = ''
+            m = re.search(r'(?im)^message-id:\s*(<[^>\s]+>)', blob)
+            original = original or (m.group(1) if m else None)
+
+    if original is None:
+        m = re.search(r'(?im)^message-id:\s*(<[^>\s]+>)', text or '')
+        original = m.group(1) if m else None
+    if recipient is None:
+        own = (own_email or '').lower()
+        for a in _ADDR_RE.findall(text or ''):
+            a = a.lower()
+            if a == own or a.split('@')[0] in _DAEMON_LOCALS:
+                continue
+            recipient = a
+            break
+    if status is None:
+        m = re.search(r'\b([45]\.\d{1,3}\.\d{1,3})\b', text or '')
+        status = m.group(1) if m else None
+    out = {}
+    if original:
+        out['original_message_id'] = original if original.startswith('<') else f'<{original}>'
+    if recipient:
+        out['recipient'] = recipient
+    if status:
+        out['status'] = status
+    return out
+
+
 # ---------------------------------------------------------------------------
 # main entry
 # ---------------------------------------------------------------------------
@@ -554,4 +628,8 @@ def _parse(raw, uid, flags, internal_date, size, too_large, max_html, max_text):
         'kind': kind,
         'attachments': attachments,
     }
+    if kind in ('bounce_hard', 'bounce_soft'):
+        info = bounce_info(root, body_text or '', to[0] if to else None)  # a bounce is addressed to the mailbox owner
+        if info:
+            msg['bounce'] = info
     return _clean_obj(msg), blobs
