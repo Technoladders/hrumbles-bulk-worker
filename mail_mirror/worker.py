@@ -74,6 +74,12 @@ def tick(deps: Deps) -> int:
         rpc(sb, 'imx_svc_reconcile', {})
     except Exception as e:
         logger.warning('[mail_mirror] reconcile failed: %s', err_text(e)[:200])
+    try:
+        # Gmail / Outlook mailboxes whose account was reconnected in Settings > Email resume (imx_09)
+        if getattr(cfg, 'OAUTH_ENABLED', False):
+            rpc(sb, 'imx_svc_revive_oauth', {})
+    except Exception as e:
+        logger.debug('[mail_mirror] revive skipped: %s', err_text(e)[:200])
     rows = rpc(sb, 'imx_svc_list_syncable', {'p_limit': cfg.LIST_LIMIT}) or []
     due = [r for r in rows if _is_due(r, deps)]
     if not due:

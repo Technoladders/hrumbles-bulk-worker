@@ -373,6 +373,13 @@ def send_message(deps, mailbox: dict, employee_id: str, payload: dict, files: li
     except Exception as e:
         logger.warning('[mail_mirror] raw copy of an outgoing message failed: %s', err_text(e)[:150])
 
+    if (mailbox.get('provider') or 'imap') != 'imap':
+        # Gmail / Outlook account: send through its API (imx_09); the provider keeps the Sent copy itself
+        from .oauth_sync import deliver_oauth
+        status, error = deliver_oauth(deps, mailbox, raw_copy, message_id, info['message_id'])
+        rpc(sb, 'imx_svc_finish_send', {'p_request_id': v['request_id'], 'p_status': status, 'p_error': error})
+        return {'message_id': message_id, 'thread_id': begun.get('thread_id'), 'send_status': status, 'error': error, 'existing': False}
+
     # SMTP
     try:
         password = deps.decrypt(mailbox['password_enc'])

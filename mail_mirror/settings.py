@@ -81,6 +81,18 @@ MAX_REQUEST_BYTES = 40 * 1024 * 1024
 RATE_LIMIT_ATTEMPTS = 10
 RATE_LIMIT_WINDOW_SECONDS = 600
 
+# Gmail / Outlook mailboxes (imx_09) ----------------------------------------------------------
+# "false" stops syncing and sending for Gmail / Outlook mailboxes only (IMAP keeps working).
+OAUTH_ENABLED = os.getenv('MAIL_MIRROR_OAUTH_ENABLED', 'true').strip().lower() not in ('0', 'false', 'no')
+OAUTH_TOKEN_URL = os.getenv('MAIL_MIRROR_OAUTH_TOKEN_URL', '').strip() or (
+    f'{SUPABASE_URL}/functions/v1/imx-oauth-token' if SUPABASE_URL else '')
+# Messages fetched per API page (Gmail list / Graph delta page size)
+OAUTH_PAGE_SIZE = 25
+# After a lost Gmail history cursor / Graph delta token, look this many days back for missed mail
+OAUTH_RESCAN_DAYS = 7
+GMAIL_FOLDERS = (('INBOX', 'inbox'), ('SENT', 'sent'))
+GRAPH_FOLDERS = (('Inbox', 'inbox'), ('Sent Items', 'sent'))
+
 AUTH_HINT = ('Check the password. For GoDaddy Professional Email also enable '
              '"Enable Titan on other apps" in webmail settings, and use an app '
              'password if two-factor is on.')

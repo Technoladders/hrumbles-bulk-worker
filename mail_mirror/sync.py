@@ -45,7 +45,8 @@ class Deps:
     """Everything sync needs from the outside world (replaced by fakes in tests)."""
 
     def __init__(self, sb, imap_factory=None, decrypt_fn=None, resolve=None, sleep=time.sleep,
-                 clock=time.monotonic, wall=time.time, cfg=settings, smtp_factory=None):
+                 clock=time.monotonic, wall=time.time, cfg=settings, smtp_factory=None,
+                 tokens=None, gmail_factory=None, graph_factory=None):
         self.sb = sb
         self.imap_factory = imap_factory or (lambda host, port, secure, timeout, pin_ip: ImapClient(host, port, secure, timeout, pin_ip))
         self.decrypt = decrypt_fn or (lambda token: default_decrypt(token, cfg.ENCRYPTION_KEY_HEX))
@@ -56,6 +57,14 @@ class Deps:
         self.wall = wall
         self.cfg = cfg
         self.sent_copy_attempts: dict[str, int] = {}
+        # Gmail / Outlook mailboxes (imx_09): access tokens from the imx-oauth-token edge function
+        if tokens is None:
+            from .oauth_token import TokenSource
+            tokens = TokenSource()
+        self.tokens = tokens
+        from .providers import GmailApi, GraphApi
+        self.gmail_factory = gmail_factory or (lambda tok, mailbox_id: GmailApi(tok, mailbox_id, sleep=sleep))
+        self.graph_factory = graph_factory or (lambda tok, mailbox_id: GraphApi(tok, mailbox_id, sleep=sleep))
 
 
 class Budget:
@@ -483,7 +492,14 @@ def _fail(sb, mailbox_id: str, msg: str) -> None:
 def _run(mailbox_id: str, deps: Deps, force: bool) -> dict:
     sb, cfg = deps.sb, deps.cfg
     mbx = rpc(sb, 'imx_svc_get_mailbox', {'p_id': mailbox_id})
-    if not mbx or mbx.get('status') != 'connected' or not mbx.get('password_enc'):
+    if not mbx or mbx.get('status') != 'connected':
+        return {'status': 'skipped', 'reason': 'not_connected'}
+    if (mbx.get('provider') or 'imap') != 'imap':
+        # Gmail / Outlook account read through its API (imx_09)
+        from .oauth_sync import run_oauth
+        org = rpc(sb, 'imx_svc_org_settings', {'p_org': mbx['organization_id']}) or {}
+        return run_oauth(mailbox_id, mbx, org, deps, force)
+    if not mbx.get('password_enc'):
         return {'status': 'skipped', 'reason': 'not_connected'}
     org = rpc(sb, 'imx_svc_org_settings', {'p_org': mbx['organization_id']}) or {}
 

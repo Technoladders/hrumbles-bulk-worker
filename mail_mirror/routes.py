@@ -271,7 +271,8 @@ def send():
         if not rpc(deps.sb, 'imx_svc_authorize', {'p_employee': user['id'], 'p_mailbox': mailbox_id, 'p_need': 'owner'}):
             return _bad(403, 'Only the mailbox owner can send from it.')
         mailbox = rpc(deps.sb, 'imx_svc_get_mailbox', {'p_id': mailbox_id})
-        if not mailbox or mailbox.get('status') != 'connected' or not mailbox.get('password_enc'):
+        if not mailbox or mailbox.get('status') != 'connected' or \
+                ((mailbox.get('provider') or 'imap') == 'imap' and not mailbox.get('password_enc')):
             return _bad(409, 'This mailbox is not connected. Reconnect it first.')
         r = send_message(deps, mailbox, user['id'], payload, files)
     except SendError as e:
