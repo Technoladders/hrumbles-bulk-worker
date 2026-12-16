@@ -237,6 +237,17 @@ class FakeDb(FakeSb):
             out.append({'uid': m['uid'], 'message_id': f'msg-{rid}', 'inserted': inserted, 'attachments': pend})
         return out
 
+    # delivery hints (imx_10) ---------------------------------------------------
+    def imx_svc_note_bounce(self, p_mailbox, p_original, p_recipient, p_status=None, p_kind='bounce_hard'):
+        self.bounce_calls = getattr(self, 'bounce_calls', [])
+        self.bounce_calls.append({'mailbox': p_mailbox, 'original': p_original, 'recipient': p_recipient,
+                                  'status': p_status, 'kind': p_kind})
+        return {'matched': 1}
+
+    def imx_svc_check_delivery(self):
+        self.delivery_checks = getattr(self, 'delivery_checks', 0) + 1
+        return {'unconfirmed': 0, 'confirmed': 0}
+
     def imx_svc_mark_attachment(self, p_id, p_state, p_storage_path=None, p_sha256=None, p_error=None):
         a = self.attachments[p_id]
         a.update(state=p_state, storage_path=p_storage_path, sha256=p_sha256, error=p_error)

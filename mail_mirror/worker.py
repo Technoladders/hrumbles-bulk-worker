@@ -4,7 +4,8 @@ max_instances=1, same pattern as mail_intake).
 
 Each tick:
   1. imx_svc_reconcile()          a send that never reported back becomes 'indeterminate'
-  2. imx_svc_list_syncable(50)    connected mailboxes whose org is enabled, gate open, lease free
+     imx_svc_check_delivery()     a Gmail / Outlook send whose copy never reached Sent becomes "Not confirmed"
+  2. imx_svc_list_syncable(50)   connected mailboxes whose org is enabled, gate open, lease free
   3. keep the ones that are due   (>= live poll interval since the last poll, or a manual
                                    resync, or a mailbox that still has work queued)
   4. sync them in a bounded thread pool; each mailbox has its own wall-clock budget and
@@ -16,7 +17,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 
-from . import settings
+from . import delivery, settings
 from .rpc import err_text, rpc
 from .sync import Deps, sync_mailbox
 
@@ -74,6 +75,8 @@ def tick(deps: Deps) -> int:
         rpc(sb, 'imx_svc_reconcile', {})
     except Exception as e:
         logger.warning('[mail_mirror] reconcile failed: %s', err_text(e)[:200])
+    # Gmail / Outlook sends whose copy never reached Sent become "Not confirmed" (imx_10; a no-op until it is applied)
+    delivery.check_delivery(sb)
     try:
         # Gmail / Outlook mailboxes whose account was reconnected in Settings > Email resume (imx_09)
         if getattr(cfg, 'OAUTH_ENABLED', False):

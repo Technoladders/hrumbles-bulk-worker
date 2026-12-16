@@ -27,6 +27,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import attachments as att
+from . import delivery
 from . import settings
 from .crypto_utils import decrypt as default_decrypt
 from .imap_client import ImapAuthError, ImapClient, ImapError
@@ -280,6 +281,7 @@ def _ingest_group(ctx: Ctx, f: dict, uids: list[int], meta: dict) -> int:
     counts = att.store_pending(ctx.sb, ctx.mbx, ctx.org, results, parsed)
     ctx.stats['attachments_stored'] += counts['stored']
     ctx.stats['ingested'] += len([r for r in results if not r.get('error')])
+    delivery.note_bounces(ctx.sb, ctx.mbx['id'], results, parsed)
     return len(parsed)
 
 

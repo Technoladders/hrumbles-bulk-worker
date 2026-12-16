@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from . import attachments as att
+from . import delivery
 from .mime_parse import normalize_message_id, parse_message
 from .oauth_token import TokenReauth, TokenUnavailable
 from .providers import CursorGone, GmailApi, GraphApi, ProviderAuthError, ProviderError, gmail_uid, graph_uid
@@ -108,6 +109,7 @@ def _ingest_items(ctx: OCtx, f: dict, items: list[dict], known: dict) -> None:
                        str(bad[0].get('error'))[:120])
     counts = att.store_pending(ctx.sb, ctx.mbx, ctx.org, results, parsed)
     ctx.stats['attachments_stored'] += counts['stored']
+    delivery.note_bounces(ctx.sb, ctx.mbx['id'], results, parsed)
     ok = [r for r in results if not r.get('error')]
     ctx.stats['ingested'] += len(ok)
     for r in ok:
