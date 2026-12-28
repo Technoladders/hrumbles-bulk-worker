@@ -39,7 +39,7 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from config import supabase, openai_client, STORAGE_BUCKET
 from text_extractor import extract_text
@@ -364,13 +364,23 @@ def _check_one_batch(job: Dict) -> str:
         return 'in_progress'
 
     if oai.status in ('failed', 'expired', 'cancelled'):
+        # An expired or cancelled batch still returns (and bills) the requests it
+        # finished. Save those first; only the unfinished files are failed.
+        note = f'OpenAI: {oai.status}'
+        if oai.output_file_id:
+            counts = _save_batch_output(job, oai.output_file_id)
+            if counts is None:
+                return 'in_progress'
+            note += f' ({counts[0]} results saved)'
+        # Files before the job: if this is interrupted, the job stays
+        # 'processing' and the next poll finishes it.
+        supabase.table('hr_resume_files').update({'ai_status': 'failed'}) \
+            .eq('ai_batch_job_id', batch_job_id).neq('ai_status', 'done').execute()
         supabase.table('hr_resume_batch_jobs').update({
-            'status': 'failed', 'error_message': f'OpenAI: {oai.status}',
+            'status': 'failed', 'error_message': note,
             'completed_at': _now(), 'updated_at': _now(),
         }).eq('id', batch_job_id).execute()
-        supabase.table('hr_resume_files').update({'ai_status': 'failed'}) \
-            .eq('ai_batch_job_id', batch_job_id).execute()
-        logger.warning(f'[Poll] Batch {openai_batch_id} terminal: {oai.status}')
+        logger.warning(f'[Poll] Batch {openai_batch_id} terminal: {note}')
         return 'failed'
 
     if oai.status == 'completed':
@@ -382,126 +392,9 @@ def _check_one_batch(job: Dict) -> str:
             logger.error(f'[Poll] {openai_batch_id} completed but output_file_id is None')
             return 'failed'
 
-        logger.info(f'[Poll] {openai_batch_id} completed. Downloading {oai.output_file_id}')
-
-        try:
-            output_text  = openai_client.files.content(oai.output_file_id).text
-            output_lines = [l for l in output_text.strip().split('\n') if l.strip()]
-        except Exception as e:
-            logger.error(f'[Poll] Output file download failed: {e}', exc_info=True)
-            supabase.table('hr_resume_batch_jobs').update({
-                'error_message': f'Output download failed (retrying): {str(e)[:300]}',
-                'updated_at':    _now(),
-            }).eq('id', batch_job_id).execute()
+        counts = _save_batch_output(job, oai.output_file_id)
+        if counts is None:
             return 'in_progress'
-
-        logger.info(f'[Poll] Downloaded {len(output_lines)} result lines')
-
-        ai_inserts  = []
-        success_ids = []
-        failed_ids  = []
-
-        for line in output_lines:
-            try:
-                parsed    = json.loads(line)
-                custom_id = parsed.get('custom_id', '')
-                hex_part  = custom_id[1:]
-                if len(hex_part) != 32:
-                    logger.warning(f'[Poll] Bad custom_id: {custom_id!r}')
-                    continue
-                file_id = (f'{hex_part[:8]}-{hex_part[8:12]}-'
-                           f'{hex_part[12:16]}-{hex_part[16:20]}-{hex_part[20:]}')
-
-                if parsed.get('error'):
-                    logger.warning(f'[Poll] OAI error for {custom_id}: {parsed["error"]}')
-                    failed_ids.append(file_id)
-                    continue
-
-                choices = parsed.get('response', {}).get('body', {}).get('choices', [])
-                content = choices[0].get('message', {}).get('content', '') if choices else ''
-                usage   = parsed.get('response', {}).get('body', {}).get('usage', {})
-
-                if not content:
-                    failed_ids.append(file_id)
-                    continue
-
-                content = content.strip()
-                if content.startswith('```'):
-                    content = '\n'.join(content.split('\n')[1:])
-                if content.endswith('```'):
-                    content = '\n'.join(content.split('\n')[:-1])
-                content = content.strip()
-
-                try:
-                    profile = json.loads(content)
-                except json.JSONDecodeError as je:
-                    logger.error(f'[Poll] JSON decode failed for {custom_id}: {je}')
-                    failed_ids.append(file_id)
-                    continue
-
-                profile = _strip_nul(profile)     # jsonb rejects \u0000
-                email = (profile.get('email') or '').lower().strip()
-                ai_inserts.append({
-                    'resume_file_id':    file_id,
-                    'batch_job_id':      batch_job_id,
-                    'organization_id':   org_id,
-                    'openai_custom_id':  custom_id,
-                    'raw_response':      _strip_nul(parsed),
-                    'extracted_profile': profile,
-                    'candidate_email':   email or None,
-                    'input_tokens':      usage.get('prompt_tokens', 0),
-                    'output_tokens':     usage.get('completion_tokens', 0),
-                })
-                success_ids.append(file_id)
-
-            except Exception as e:
-                logger.error(f'[Poll] Line parse error: {e}', exc_info=True)
-                continue
-
-        logger.info(f'[Poll] Parsed: {len(success_ids)} ok, {len(failed_ids)} failed')
-
-        # Only files whose hr_resume_ai_results row exists may become
-        # ai_status='done': claim_ingest_batch INNER JOINs that table, so a
-        # 'done' file without a result is claimed every tick but never returned
-        # (it used to cycle forever via the 15-min attempt reset).
-        stored_ids: set = set()
-        for i in range(0, len(ai_inserts), 50):
-            chunk = ai_inserts[i:i+50]
-            try:
-                supabase.table('hr_resume_ai_results').insert(chunk).execute()
-                stored_ids.update(r['resume_file_id'] for r in chunk)
-            except Exception as e:
-                # Any chunk failure (duplicate or not) falls back to row-by-row,
-                # so one bad row fails alone instead of discarding the other 49
-                # results — production lost whole 50-row chunks this way.
-                logger.warning(f'[Poll] Chunk {i//50+1} insert failed ({str(e)[:200]}); inserting row-by-row')
-                for row in chunk:
-                    try:
-                        supabase.table('hr_resume_ai_results').insert(row).execute()
-                        stored_ids.add(row['resume_file_id'])
-                    except Exception as re:
-                        if 'duplicate' in str(re).lower() or '23505' in str(re):
-                            stored_ids.add(row['resume_file_id'])  # already present = ok
-                        else:
-                            logger.error(f'[Poll] Row insert failed {row["resume_file_id"]}: {re}')
-
-        logger.info(f'[Poll] Inserted {len(stored_ids)} ai_result rows')
-
-        not_stored = [fid for fid in success_ids if fid not in stored_ids]
-        if not_stored:
-            logger.error(f'[Poll] {len(not_stored)} parsed results could not be stored; marking ai_status=failed')
-            failed_ids.extend(not_stored)
-        success_ids = [fid for fid in success_ids if fid in stored_ids]
-
-        if success_ids:
-            supabase.table('hr_resume_files').update({
-                'ai_status': 'done', 'updated_at': _now(),
-            }).in_('id', success_ids).execute()
-
-        if failed_ids:
-            supabase.table('hr_resume_files').update({
-                'ai_status': 'failed', 'updated_at': _now(),
-            }).in_('id', failed_ids).execute()
 
         supabase.table('hr_resume_batch_jobs').update({
             'status': 'completed', 'error_message': None,
@@ -516,11 +409,144 @@ def _check_one_batch(job: Dict) -> str:
             except Exception as e:
                 logger.warning(f'[Poll] Could not delete input file {input_file_id}: {e}')
 
-        logger.info(f'[Poll] {openai_batch_id} complete: {len(success_ids)} ok, {len(failed_ids)} failed')
+        logger.info(f'[Poll] {openai_batch_id} complete: {counts[0]} ok, {counts[1]} failed')
         return 'completed'
 
     logger.warning(f'[Poll] {openai_batch_id} unknown status: {oai.status}')
     return 'unknown'
+
+
+def _save_batch_output(job: Dict, output_file_id: str) -> Optional[Tuple[int, int]]:
+    """
+    Store the results in a batch output file and set each file in it done or
+    failed. Returns (done, failed), or None if the file could not be downloaded:
+    the caller then leaves the job 'processing' so the next poll retries.
+    """
+    batch_job_id = job['id']
+    org_id       = job['organization_id']
+
+    logger.info(f'[Poll] Downloading {output_file_id}')
+
+    try:
+        output_text  = openai_client.files.content(output_file_id).text
+        output_lines = [l for l in output_text.strip().split('\n') if l.strip()]
+    except Exception as e:
+        logger.error(f'[Poll] Output file download failed: {e}', exc_info=True)
+        supabase.table('hr_resume_batch_jobs').update({
+            'error_message': f'Output download failed (retrying): {str(e)[:300]}',
+            'updated_at':    _now(),
+        }).eq('id', batch_job_id).execute()
+        return None
+
+    logger.info(f'[Poll] Downloaded {len(output_lines)} result lines')
+
+    ai_inserts  = []
+    success_ids = []
+    failed_ids  = []
+
+    for line in output_lines:
+        try:
+            parsed    = json.loads(line)
+            custom_id = parsed.get('custom_id', '')
+            hex_part  = custom_id[1:]
+            if len(hex_part) != 32:
+                logger.warning(f'[Poll] Bad custom_id: {custom_id!r}')
+                continue
+            file_id = (f'{hex_part[:8]}-{hex_part[8:12]}-'
+                       f'{hex_part[12:16]}-{hex_part[16:20]}-{hex_part[20:]}')
+
+            if parsed.get('error'):
+                logger.warning(f'[Poll] OAI error for {custom_id}: {parsed["error"]}')
+                failed_ids.append(file_id)
+                continue
+
+            choices = parsed.get('response', {}).get('body', {}).get('choices', [])
+            content = choices[0].get('message', {}).get('content', '') if choices else ''
+            usage   = parsed.get('response', {}).get('body', {}).get('usage', {})
+
+            if not content:
+                failed_ids.append(file_id)
+                continue
+
+            content = content.strip()
+            if content.startswith('```'):
+                content = '\n'.join(content.split('\n')[1:])
+            if content.endswith('```'):
+                content = '\n'.join(content.split('\n')[:-1])
+            content = content.strip()
+
+            try:
+                profile = json.loads(content)
+            except json.JSONDecodeError as je:
+                logger.error(f'[Poll] JSON decode failed for {custom_id}: {je}')
+                failed_ids.append(file_id)
+                continue
+
+            profile = _strip_nul(profile)     # jsonb rejects \u0000
+            email = (profile.get('email') or '').lower().strip()
+            ai_inserts.append({
+                'resume_file_id':    file_id,
+                'batch_job_id':      batch_job_id,
+                'organization_id':   org_id,
+                'openai_custom_id':  custom_id,
+                'raw_response':      _strip_nul(parsed),
+                'extracted_profile': profile,
+                'candidate_email':   email or None,
+                'input_tokens':      usage.get('prompt_tokens', 0),
+                'output_tokens':     usage.get('completion_tokens', 0),
+            })
+            success_ids.append(file_id)
+
+        except Exception as e:
+            logger.error(f'[Poll] Line parse error: {e}', exc_info=True)
+            continue
+
+    logger.info(f'[Poll] Parsed: {len(success_ids)} ok, {len(failed_ids)} failed')
+
+    # Only files whose hr_resume_ai_results row exists may become
+    # ai_status='done': claim_ingest_batch INNER JOINs that table, so a
+    # 'done' file without a result is claimed every tick but never returned
+    # (it used to cycle forever via the 15-min attempt reset).
+    stored_ids: set = set()
+    for i in range(0, len(ai_inserts), 50):
+        chunk = ai_inserts[i:i+50]
+        try:
+            supabase.table('hr_resume_ai_results').insert(chunk).execute()
+            stored_ids.update(r['resume_file_id'] for r in chunk)
+        except Exception as e:
+            # Any chunk failure (duplicate or not) falls back to row-by-row,
+            # so one bad row fails alone instead of discarding the other 49
+            # results — production lost whole 50-row chunks this way.
+            logger.warning(f'[Poll] Chunk {i//50+1} insert failed ({str(e)[:200]}); inserting row-by-row')
+            for row in chunk:
+                try:
+                    supabase.table('hr_resume_ai_results').insert(row).execute()
+                    stored_ids.add(row['resume_file_id'])
+                except Exception as re:
+                    if 'duplicate' in str(re).lower() or '23505' in str(re):
+                        stored_ids.add(row['resume_file_id'])  # already present = ok
+                    else:
+                        logger.error(f'[Poll] Row insert failed {row["resume_file_id"]}: {re}')
+
+    logger.info(f'[Poll] Inserted {len(stored_ids)} ai_result rows')
+
+    not_stored = [fid for fid in success_ids if fid not in stored_ids]
+    if not_stored:
+        logger.error(f'[Poll] {len(not_stored)} parsed results could not be stored; marking ai_status=failed')
+        failed_ids.extend(not_stored)
+    success_ids = [fid for fid in success_ids if fid in stored_ids]
+
+    if success_ids:
+        supabase.table('hr_resume_files').update({
+            'ai_status': 'done', 'updated_at': _now(),
+        }).in_('id', success_ids).execute()
+
+    if failed_ids:
+        supabase.table('hr_resume_files').update({
+            'ai_status': 'failed', 'updated_at': _now(),
+        }).in_('id', failed_ids).execute()
+
+    return len(success_ids), len(failed_ids)
 
 
 # ════════════════════════════════════════════════════════════════════════════
