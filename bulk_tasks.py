@@ -541,36 +541,37 @@ def ingest_candidates_batch():
 
     logger.info(f'[Ingest] Processing {len(rows)} candidates')
 
-    # P2: collect all emails from this batch, then do ONE bulk SELECT
-    # instead of one SELECT per row (was: N queries, now: 1 query)
-    emails_in_batch = set()
+    # P2: one bulk SELECT per organization instead of one SELECT per row.
+    # The worker uses the service role, so RLS does not apply: every lookup must
+    # filter by organization_id, or one organization's upload overwrites
+    # another's profile.
+    emails_by_org: Dict[str, set] = {}
     for row in rows:
-        profile = row.get('extracted_profile') or {}
-        email   = (profile.get('email') or row.get('candidate_email') or '').lower().strip()
+        email = _row_email(row)
         if email:
-            emails_in_batch.add(email)
+            emails_by_org.setdefault(row['organization_id'], set()).add(email)
 
-    existing_map: Dict[str, Dict] = {}
-    if emails_in_batch:
+    # org_id -> {email: profile}; None means "lookup failed, check row by row"
+    existing_maps: Dict[str, Optional[Dict[str, Dict]]] = {}
+    for org_id, emails in emails_by_org.items():
         try:
             ex = supabase.table('hr_talent_pool') \
                 .select('id, email, updated_at, resume_path, organization_id') \
-                .in_('email', list(emails_in_batch)) \
+                .eq('organization_id', org_id) \
+                .in_('email', list(emails)) \
                 .execute()
-            # Key by lowercase email for O(1) lookup per row
-            for rec in (ex.data or []):
-                existing_map[rec['email'].lower()] = rec
-            logger.debug(f'[Ingest] Batch email lookup: {len(emails_in_batch)} queried, {len(existing_map)} found')
+            existing_maps[org_id] = {rec['email'].lower(): rec for rec in (ex.data or [])}
+            logger.debug(f'[Ingest] Org {org_id[:8]} email lookup: {len(emails)} queried, {len(existing_maps[org_id])} found')
         except Exception as e:
             # Non-fatal: fall back to per-row lookup if batch query fails
-            logger.warning(f'[Ingest] Batch email lookup failed, falling back to per-row: {e}')
-            existing_map = {}
+            logger.warning(f'[Ingest] Org {org_id[:8]} email lookup failed, falling back to per-row: {e}')
+            existing_maps[org_id] = None
 
     inserted = updated = skipped = failed = 0
 
     for row in rows:
         try:
-            outcome = _ingest_one(row, existing_map)
+            outcome = _ingest_one(row, existing_maps.get(row['organization_id']))
             if outcome == 'INSERTED':        inserted += 1
             elif outcome == 'UPDATED':       updated  += 1
             elif outcome.startswith('SKIP'): skipped  += 1
@@ -585,12 +586,18 @@ def ingest_candidates_batch():
             'skipped': skipped, 'failed': failed}
 
 
+def _row_email(row: Dict) -> str:
+    profile = row.get('extracted_profile') or {}
+    return (profile.get('email') or row.get('candidate_email') or '').lower().strip()
+
+
 def _ingest_one(row: Dict, existing_map: Optional[Dict] = None) -> str:
     """
     Ingest a single candidate from AI result into hr_talent_pool.
 
-    existing_map: pre-fetched dict keyed by lowercase email (from batch lookup).
-                  If None or email not found in map, falls back to individual SELECT.
+    existing_map: this row's organization's profiles, keyed by lowercase email
+                  (from the batch lookup). Profiles inserted here are added to
+                  it. If None, falls back to an individual SELECT.
     """
     file_id      = row['resume_file_id']
     ai_result_id = row['ai_result_id']
@@ -601,9 +608,7 @@ def _ingest_one(row: Dict, existing_map: Optional[Dict] = None) -> str:
     uploaded_by  = row.get('uploaded_by')   # D1: who originally uploaded this resume file
     now          = datetime.now(timezone.utc)
 
-    email = (
-        (profile.get('email') or '') or (row.get('candidate_email') or '')
-    ).lower().strip()
+    email = _row_email(row)
 
     resume_url = None
     if storage_path:
@@ -626,10 +631,12 @@ def _ingest_one(row: Dict, existing_map: Optional[Dict] = None) -> str:
     elif existing_map is not None:
         existing_data = None   # not in map → definitely a new candidate
     else:
-        # Fallback: individual SELECT (used when batch lookup failed)
+        # Fallback: individual SELECT (used when batch lookup failed).
+        # ilike for case only: '_' and '%' are common in emails, so escape them.
+        pattern = email.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         _res = supabase.table('hr_talent_pool') \
             .select('id, updated_at, resume_text, resume_path') \
-            .eq('organization_id', org_id).ilike('email', email).limit(1).execute()
+            .eq('organization_id', org_id).ilike('email', pattern).limit(1).execute()
         existing_data = _res.data[0] if _res.data else None
 
     action       = 'UNKNOWN'
@@ -641,6 +648,10 @@ def _ingest_one(row: Dict, existing_map: Optional[Dict] = None) -> str:
         ins          = supabase.table('hr_talent_pool').insert(data).execute()
         candidate_id = ins.data[0]['id'] if ins.data else None
         action       = 'INSERTED'
+        # A later file in this batch with the same email must see this profile.
+        if existing_map is not None and candidate_id:
+            existing_map[email] = {'id': candidate_id, 'updated_at': _now(),
+                                   'resume_path': resume_url, 'organization_id': org_id}
     else:
         candidate_id = existing_data['id']
         try:
@@ -653,7 +664,8 @@ def _ingest_one(row: Dict, existing_map: Optional[Dict] = None) -> str:
         age_days = (now - upd_at).days
         if age_days > 30:
             data = _build_update_payload(profile, resume_url, resume_text, uploaded_by)
-            supabase.table('hr_talent_pool').update(data).eq('id', candidate_id).execute()
+            supabase.table('hr_talent_pool').update(data) \
+                .eq('id', candidate_id).eq('organization_id', org_id).execute()
             field_changes = list(data.keys())
             action = 'UPDATED'
         else:
@@ -665,7 +677,8 @@ def _ingest_one(row: Dict, existing_map: Optional[Dict] = None) -> str:
                 # since we're writing to the row.
                 if uploaded_by:
                     partial['updated_by'] = uploaded_by
-                supabase.table('hr_talent_pool').update(partial).eq('id', candidate_id).execute()
+                supabase.table('hr_talent_pool').update(partial) \
+                    .eq('id', candidate_id).eq('organization_id', org_id).execute()
                 field_changes = list(partial.keys())
             action = 'SKIPPED_RECENT'
 
